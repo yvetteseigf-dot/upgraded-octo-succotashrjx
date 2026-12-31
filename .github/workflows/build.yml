@@ -1,0 +1,187 @@
+herename: Build QuickClient
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip file
+
+      - name: Verify and extract project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE="Quick_hdjd6467_NO_BUNDLED_ONNX.zip"
+
+          echo "Repository files:"
+          ls -lah
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "ERROR: Archive not found: $ZIP_FILE"
+            find . -maxdepth 3 -type f -iname "*.zip" -print
+            exit 1
+          fi
+
+          file "$ZIP_FILE"
+          ls -lh "$ZIP_FILE"
+
+          python3 - "$ZIP_FILE" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+
+          if not zipfile.is_zipfile(path):
+              raise SystemExit("Invalid ZIP archive")
+
+          with zipfile.ZipFile(path) as z:
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"Corrupted ZIP entry: {bad}")
+              print(f"ZIP OK: {len(z.infolist())} entries")
+          PY
+
+          rm -rf _project
+          mkdir -p _project
+
+          python3 - "$ZIP_FILE" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          archive = Path(sys.argv[1])
+          target = Path("_project").resolve()
+
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  destination = (target / item.filename).resolve()
+
+                  if not destination.is_relative_to(target):
+                      raise SystemExit(f"Unsafe ZIP path: {item.filename}")
+
+                  if item.is_dir():
+                      destination.mkdir(parents=True, exist_ok=True)
+                  else:
+                      destination.parent.mkdir(parents=True, exist_ok=True)
+                      with z.open(item) as source:
+                          destination.write_bytes(source.read())
+
+          print("Extraction successful")
+          PY
+
+          chmod -R u+rwX _project
+
+      - name: Locate Gradle project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t wrappers < <(
+            find _project -type f -name gradlew
+          )
+
+          if [ "${#wrappers[@]}" -ne 1 ]; then
+            echo "Expected exactly one gradlew"
+            find _project \( \
+              -name gradlew -o \
+              -name build.gradle -o \
+              -name build.gradle.kts \
+            \) -print
+            exit 1
+          fi
+
+          PROJECT="$(dirname "${wrappers[0]}")"
+
+          if [ ! -f "$PROJECT/build.gradle" ] && \
+             [ ! -f "$PROJECT/build.gradle.kts" ]; then
+            echo "Gradle build file missing"
+            exit 1
+          fi
+
+          echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
+          echo "Project: $PROJECT"
+
+      - name: Verify project files
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod -R u+rwX "$PROJECT"
+
+          echo "Checking project files:"
+          find "$PROJECT" -type f \
+            \( -name "ShaderUniformLayout.java" \
+            -o -name "BufferBuilderMixin.java" \) -print
+
+          ls -lah "$PROJECT"
+
+      - name: Grant Gradle permission
+        run: chmod +x "$PROJECT/gradlew"
+
+      - name: Check Java and Gradle
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          java -version
+          ./gradlew --version
+
+      - name: Build QuickClient
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          ./gradlew clean build --no-daemon --stacktrace
+
+      - name: Collect JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p release
+
+          if [ ! -d "$PROJECT/build/libs" ]; then
+            echo "Build output directory not found!"
+            exit 1
+          fi
+
+          find "$PROJECT/build/libs" -maxdepth 1 -type f \
+            -name "*.jar" \
+            ! -name "*-sources.jar" \
+            ! -name "*-javadoc.jar" \
+            -exec cp {} release/ \;
+
+          if [ -z "$(ls -A release)" ]; then
+            echo "No JAR generated!"
+            exit 1
+          fi
+
+          echo "Generated JAR files:"
+          ls -lh release/
+
+      - name: Upload JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuickClient-JAR
+          path: release/*.jar
+          if-no-files-found: error

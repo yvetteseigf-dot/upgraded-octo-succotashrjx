@@ -1,4 +1,4 @@
-herename: Build QuickClient
+name: Build QuickClient
 
 on:
   workflow_dispatch:
